@@ -98,17 +98,15 @@ jobs:
           if [ -z "$LATEST_TAG" ]; then
             NEXT_VER="$MANIFEST_VER"
           elif ! git rev-parse "v${MANIFEST_VER}" >/dev/null 2>&1; then
-            # Tu as modifié manifest.json à la main (ex: 1.1.0) : on publie cette version
             NEXT_VER="$MANIFEST_VER"
           else
-            # Même version que le dernier tag : auto-incrément du patch
             IFS='.' read -r MAJOR MINOR PATCH <<< "$LATEST_VER"
             NEXT_VER="${MAJOR}.${MINOR}.$((PATCH + 1))"
           fi
 
           NEXT_TAG="v${NEXT_VER}"
 
-          python - <<'PY'
+          NEXT_VER="$NEXT_VER" python - <<'PY'
           import json, os
           from pathlib import Path
           p = Path("custom_components/cinema_nostalgia/manifest.json")
@@ -119,8 +117,6 @@ jobs:
 
           echo "next_ver=${NEXT_VER}" >> "$GITHUB_OUTPUT"
           echo "next_tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
-        env:
-          NEXT_VER_CHECK: "1"
         shell: bash
 
       - name: Commit manifest, push tag & publish Release with DB
