@@ -1,4 +1,4 @@
-"""Capteurs : Film du jour + Titres 1 à 7 de la semaine cinéma."""
+"""Eight movie sensors for the Wednesday–Tuesday cinema week."""
 
 from __future__ import annotations
 
@@ -11,20 +11,19 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
-from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .coordinator import CinemaNostalgiaCoordinator
 
-DAY_LABELS_FR = {
-    0: "Lun",
-    1: "Mar",
-    2: "Mer",
-    3: "Jeu",
-    4: "Ven",
-    5: "Sam",
-    6: "Dim",
-}
+DAY_NAMES = (
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+)
 
 
 async def async_setup_entry(
@@ -32,118 +31,90 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    coordinator: CinemaNostalgiaCoordinator = hass.data[DOMAIN][entry.entry_id]
-    entities: list[SensorEntity] = [DailyMovieSensor(coordinator, entry)]
-    for slot in range(1, 8):
-        entities.append(WeekSlotTitleSensor(coordinator, entry, slot))
-    async_add_entities(entities)
+    """Set up the movie of the day and the seven cinema week slots."""
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    async_add_entities(
+        [CinemaMovieSensor(coordinator, entry, slot) for slot in (None, *range(1, 8))]
+    )
 
 
-class DailyMovieSensor(CoordinatorEntity[CinemaNostalgiaCoordinator], SensorEntity):
-    """Expose le film nostalgique du jour et toutes ses métadonnées."""
+class CinemaMovieSensor(CoordinatorEntity[CinemaNostalgiaCoordinator], SensorEntity):
+    """Expose a movie's title, poster and cinema week metadata."""
 
     _attr_has_entity_name = True
-    _attr_name = "Film du jour"
     _attr_icon = "mdi:filmstrip"
-
-    def __init__(
-        self, coordinator: CinemaNostalgiaCoordinator, entry: ConfigEntry
-    ) -> None:
-        super().__init__(coordinator)
-        self._attr_unique_id = f"{entry.entry_id}_daily_movie"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, entry.entry_id)},
-            name="Cinema Nostalgia",
-            manufacturer="UMAC Company",
-            model="Box-Office FR (1990-2025+)",
-            entry_type=DeviceEntryType.SERVICE,
-        )
-
-    @property
-    def native_value(self) -> str | None:
-        if not self.coordinator.data:
-            return None
-        movie = self.coordinator.data.get("today") or {}
-        return f"{movie.get('title')} ({movie.get('year')})"
-
-    @property
-    def entity_picture(self) -> str | None:
-        if not self.coordinator.data:
-            return None
-        return (self.coordinator.data.get("today") or {}).get("poster_url")
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        if not self.coordinator.data:
-            return {}
-        data = self.coordinator.data
-        movie = data.get("today") or {}
-        schedule_summary = {
-            day: f"{m['title']} ({m['year']}) - {m['imdb_id']}"
-            for day, m in (data.get("week_schedule") or {}).items()
-        }
-        return {
-            **movie,
-            "reference_wednesday": data.get("reference_wednesday"),
-            "pool_size": data.get("pool_size"),
-            "db_release_tag": data.get("db_release_tag"),
-            "week_schedule": schedule_summary,
-        }
-
-
-class WeekSlotTitleSensor(CoordinatorEntity[CinemaNostalgiaCoordinator], SensorEntity):
-    """Titre et rôle calendaire (Mercredi -> Mardi) pour l'un des 7 créneaux."""
-
-    _attr_has_entity_name = True
-    _attr_icon = "mdi:movie-open"
 
     def __init__(
         self,
         coordinator: CinemaNostalgiaCoordinator,
         entry: ConfigEntry,
-        slot: int,
+        slot: int | None,
     ) -> None:
         super().__init__(coordinator)
         self._slot = slot
-        self._attr_name = f"Titre {slot}"
-        self._attr_unique_id = f"{entry.entry_id}_title_slot_{slot}"
+        suffix = "daily_movie" if slot is None else f"movie_{slot}"
+        self._attr_unique_id = f"{entry.entry_id}_{suffix}"
+        self._attr_name = "Daily Movie" if slot is None else f"Movie {slot}"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, entry.entry_id)},
             name="Cinema Nostalgia",
             manufacturer="UMAC Company",
-            model="Box-Office FR (1990-2025+)",
+            model="French Box Office",
             entry_type=DeviceEntryType.SERVICE,
         )
 
-    def _slot_context(self) -> tuple[str | None, dict[str, Any]]:
-        if not self.coordinator.data:
-            return None, {}
-        ref_wed_str = self.coordinator.data.get("reference_wednesday")
-        if not ref_wed_str:
-            return None, {}
-        slot_date = date.fromisoformat(ref_wed_str) + timedelta(days=self._slot - 1)
-        day_iso = slot_date.isoformat()
-        today_iso = dt_util.now().date().isoformat()
-        schedule = self.coordinator.data.get("week_schedule") or {}
-        movie = schedule.get(day_iso) or {}
-        return day_iso, {
-            "slot": self._slot,
-            "date": day_iso,
-            "day_label": DAY_LABELS_FR[slot_date.weekday()],
-            "is_today": day_iso == today_iso,
-            "title": movie.get("title"),
-            "year": movie.get("year"),
-            "imdb_id": movie.get("imdb_id"),
-            "rating": movie.get("rating"),
-            "poster_url": movie.get("poster_url"),
-        }
+    def _movie_date(self) -> date:
+        data = self.coordinator.data
+        if self._slot is None:
+            return date.fromisoformat(data["today_date"])
+        return date.fromisoformat(data["reference_wednesday"]) + timedelta(
+            days=self._slot - 1
+        )
+
+    @property
+    def _movie(self) -> dict[str, Any]:
+        data = self.coordinator.data
+        if not data:
+            return {}
+        return data["week_schedule"].get(self._movie_date().isoformat(), {})
 
     @property
     def native_value(self) -> str | None:
-        _, ctx = self._slot_context()
-        return ctx.get("title")
+        movie = self._movie
+        if not movie.get("title"):
+            return None
+        value = movie["title"]
+        if self._slot is None and movie.get("year"):
+            value = f"{value} ({movie['year']})"
+        return value[:255]
+
+    @property
+    def entity_picture(self) -> str | None:
+        return self._movie.get("poster_url")
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        _, ctx = self._slot_context()
-        return ctx
+        data = self.coordinator.data
+        if not data:
+            return {}
+
+        movie_date = self._movie_date()
+        day_name = DAY_NAMES[movie_date.weekday()]
+        slot = (movie_date - date.fromisoformat(data["reference_wednesday"])).days + 1
+        attributes = {
+            **self._movie,
+            "slot": slot,
+            "date": movie_date.isoformat(),
+            "day_name": day_name,
+            "day_label": day_name[:3],
+            "is_today": movie_date.isoformat() == data["today_date"],
+            "reference_wednesday": data["reference_wednesday"],
+            "pool_size": data["pool_size"],
+            "db_release_tag": data["db_release_tag"],
+        }
+        if self._slot is None:
+            attributes["week_schedule"] = {
+                day: f"{movie['title']} ({movie['year']}) - {movie['imdb_id']}"
+                for day, movie in data["week_schedule"].items()
+            }
+        return attributes

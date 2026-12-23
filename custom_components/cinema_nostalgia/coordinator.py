@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
 import gzip
 import json
 import logging
-from pathlib import Path
 import random
 import shutil
 import sqlite3
+from asyncio import Lock
+from calendar import monthrange
+from collections.abc import Callable
+from contextlib import closing
+from datetime import date, datetime, timedelta
+from io import BytesIO
+from pathlib import Path
 from typing import Any
 
 import aiohttp
-
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
@@ -61,22 +65,15 @@ class CinemaNostalgiaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.storage_dir = Path(hass.config.path(".storage", DOMAIN))
         self.db_path = self.storage_dir / "movies.db"
         self.state_path = self.storage_dir / "state.json"
-        self._unsub_midnight: Any = None
+        self._state_lock = Lock()
+        self._radarr_lock = Lock()
+        self._radarr_ids: set[int] | None = None
 
-    def async_setup_midnight_listener(self) -> None:
-        """Force un rafraîchissement chaque nuit à 00:00:05 pour changer de film."""
-        self._unsub_midnight = async_track_time_change(
-            self.hass,
-            self._handle_midnight,
-            hour=0,
-            minute=0,
-            second=5,
+    def async_track_daily_refresh(self) -> Callable[[], None]:
+        """Refresh after midnight in Home Assistant's local time zone."""
+        return async_track_time_change(
+            self.hass, self._handle_midnight, hour=0, minute=0, second=5
         )
-
-    def async_shutdown_listeners(self) -> None:
-        if self._unsub_midnight:
-            self._unsub_midnight()
-            self._unsub_midnight = None
 
     async def _handle_midnight(self, _now: datetime) -> None:
         await self.async_request_refresh()
@@ -92,78 +89,92 @@ class CinemaNostalgiaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_ensure_database(self, state: dict[str, Any]) -> None:
         """Télécharge movies.db.gz depuis GitHub Releases si absent ou si nouvelle release."""
-        await self.hass.async_add_executor_job(
-            lambda: self.storage_dir.mkdir(parents=True, exist_ok=True)
-        )
+        has_database = await self.hass.async_add_executor_job(self.db_path.is_file)
+        today = dt_util.now().date()
+        if has_database:
+            try:
+                last_check = date.fromisoformat(state.get("last_release_check", ""))
+            except (TypeError, ValueError):
+                pass
+            else:
+                if timedelta(0) <= today - last_check < timedelta(days=7):
+                    return
 
         session = async_get_clientsession(self.hass)
-        need_download = not self.db_path.exists()
-        latest_tag = state.get("db_release_tag")
+        remote_tag = None
         download_url = DEFAULT_DB_URL
+        try:
+            async with session.get(
+                GITHUB_LATEST_RELEASE_API, timeout=aiohttp.ClientTimeout(total=15)
+            ) as response:
+                response.raise_for_status()
+                release = await response.json()
+                remote_tag = release["tag_name"]
+                asset = next(
+                    item for item in release["assets"] if item["name"] == "movies.db.gz"
+                )
+                download_url = asset["browser_download_url"]
+        except (
+            aiohttp.ClientError,
+            TimeoutError,
+            ValueError,
+            KeyError,
+            TypeError,
+            StopIteration,
+        ):
+            if has_database:
+                _LOGGER.debug("Could not check the Cinema Nostalgia release")
+                return
 
-        last_check_str = state.get("last_release_check")
-        should_check_remote = need_download
-        if not should_check_remote and last_check_str:
-            try:
-                last_check = date.fromisoformat(last_check_str)
-                should_check_remote = (dt_util.now().date() - last_check).days >= 7
-            except ValueError:
-                should_check_remote = True
-        elif not last_check_str:
-            should_check_remote = True
-
-        if should_check_remote:
-            try:
-                async with session.get(
-                    GITHUB_LATEST_RELEASE_API, timeout=aiohttp.ClientTimeout(total=15)
-                ) as resp:
-                    if resp.status == 200:
-                        rel = await resp.json()
-                        remote_tag = rel.get("tag_name")
-                        for asset in rel.get("assets", []):
-                            if asset.get("name") == "movies.db.gz":
-                                download_url = asset.get(
-                                    "browser_download_url", DEFAULT_DB_URL
-                                )
-                                break
-                        if remote_tag and remote_tag != latest_tag:
-                            need_download = True
-                            latest_tag = remote_tag
-                        state["last_release_check"] = dt_util.now().date().isoformat()
-            except aiohttp.ClientError as err:
-                _LOGGER.warning("Impossible de vérifier la release GitHub : %s", err)
-
-        if not need_download:
+        if has_database and remote_tag == state.get("db_release_tag"):
+            state["last_release_check"] = today.isoformat()
+            await self._async_save_state(state)
             return
 
-        _LOGGER.info("Téléchargement de la base Cinema Nostalgia depuis %s", download_url)
-        gz_tmp = self.storage_dir / "movies.db.gz.tmp"
         try:
             async with session.get(
                 download_url, timeout=aiohttp.ClientTimeout(total=60)
-            ) as resp:
-                if resp.status != 200:
-                    raise UpdateFailed(
-                        f"Échec téléchargement movies.db.gz (HTTP {resp.status})"
-                    )
-                payload = await resp.read()
+            ) as response:
+                response.raise_for_status()
+                payload = await response.read()
+            await self.hass.async_add_executor_job(self._replace_database_sync, payload)
+        except (
+            aiohttp.ClientError,
+            TimeoutError,
+            OSError,
+            EOFError,
+            sqlite3.Error,
+        ) as err:
+            if not has_database:
+                raise UpdateFailed(
+                    f"Could not download the movie database: {err}"
+                ) from err
+            _LOGGER.warning("Could not update the movie database: %s", err)
+            return
 
-            def _write_and_extract() -> None:
-                gz_tmp.write_bytes(payload)
-                db_tmp = self.storage_dir / "movies.db.tmp"
-                with gzip.open(gz_tmp, "rb") as f_in, db_tmp.open("wb") as f_out:
-                    shutil.copyfileobj(f_in, f_out)
-                db_tmp.replace(self.db_path)
-                gz_tmp.unlink(missing_ok=True)
+        state["db_release_tag"] = remote_tag
+        if remote_tag:
+            state["last_release_check"] = today.isoformat()
+        await self._async_save_state(state)
 
-            await self.hass.async_add_executor_job(_write_and_extract)
-            if latest_tag:
-                state["db_release_tag"] = latest_tag
-            await self._async_save_state(state)
-        except Exception as err:
-            if not self.db_path.exists():
-                raise UpdateFailed(f"Base SQLite indisponible : {err}") from err
-            _LOGGER.warning("Conservation de la base locale existante suite à erreur : %s", err)
+    def _replace_database_sync(self, payload: bytes) -> None:
+        """Validate a downloaded database before replacing the local copy."""
+        self.storage_dir.mkdir(parents=True, exist_ok=True)
+        db_tmp = self.db_path.with_suffix(".db.tmp")
+        try:
+            with (
+                gzip.GzipFile(fileobj=BytesIO(payload)) as compressed,
+                db_tmp.open("wb") as target,
+            ):
+                shutil.copyfileobj(compressed, target)
+            with closing(sqlite3.connect(db_tmp)) as conn:
+                if conn.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                    raise sqlite3.DatabaseError("Database integrity check failed")
+                if not conn.execute("SELECT tmdb_id FROM movies LIMIT 1").fetchone():
+                    raise sqlite3.DatabaseError("Database contains no movies")
+            db_tmp.replace(self.db_path)
+        finally:
+            db_tmp.unlink(missing_ok=True)
 
     async def _async_load_state(self) -> dict[str, Any]:
         default_state: dict[str, Any] = {
@@ -178,7 +189,9 @@ class CinemaNostalgiaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return dict(default_state)
             try:
                 loaded = json.loads(self.state_path.read_text(encoding="utf-8"))
-                return {**default_state, **loaded}
+                if isinstance(loaded, dict):
+                    return {**default_state, **loaded}
+                return default_state
             except (json.JSONDecodeError, OSError):
                 return dict(default_state)
 
@@ -187,9 +200,11 @@ class CinemaNostalgiaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _async_save_state(self, state: dict[str, Any]) -> None:
         def _write() -> None:
             self.storage_dir.mkdir(parents=True, exist_ok=True)
-            self.state_path.write_text(
+            temporary = self.state_path.with_suffix(".json.tmp")
+            temporary.write_text(
                 json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
             )
+            temporary.replace(self.state_path)
 
         await self.hass.async_add_executor_job(_write)
 
@@ -210,14 +225,15 @@ class CinemaNostalgiaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             mm, dd = ref_wed.month, ref_wed.day
             target_wednesdays: list[str] = []
             for y in range(min_y, max_y + 1):
-                safe_dd = min(dd, 28) if mm == 2 else dd
+                safe_dd = min(dd, monthrange(y, mm)[1])
                 d = date(y, mm, safe_dd)
                 wed_y = d - timedelta(days=(d.weekday() - 2) % 7)
                 target_wednesdays.append(wed_y.isoformat())
 
             placeholders = ",".join("?" for _ in target_wednesdays)
+            pool: list[dict[str, Any]] = []
 
-            for threshold in (min_score, 11.5, 0.0):
+            for threshold in dict.fromkeys((min_score, min(min_score, 11.5), 0.0)):
                 rows = conn.execute(
                     f"""
                     SELECT * FROM movies
@@ -228,15 +244,16 @@ class CinemaNostalgiaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     (*target_wednesdays, threshold),
                 ).fetchall()
 
-                pool = [
-                    self._format_movie_row(dict(r))
-                    for r in rows
-                    if r["imdb_id"] not in excluded_imdb
-                ]
+                used_imdb = set(excluded_imdb)
+                pool = []
+                for row in rows:
+                    if row["imdb_id"] in used_imdb:
+                        continue
+                    used_imdb.add(row["imdb_id"])
+                    pool.append(self._format_movie_row(dict(row)))
                 if len(pool) >= 7:
                     return pool
 
-            # Dernier recours si l'utilisateur a marqué tous les films de la semaine comme vus
             return pool
         finally:
             conn.close()
@@ -256,13 +273,13 @@ class CinemaNostalgiaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             genres = []
 
         return {
-            "tmdb_id": row["tmdb_id"],
+            "tmdb_id": int(row["tmdb_id"]),
             "imdb_id": imdb_id,
             "imdb_url": f"{IMDB_TITLE_BASE}{imdb_id}/",
             "title": title,
             "original_title": orig_title,
             "original_language": row.get("original_language") or "",
-            "year": row["release_year"],
+            "year": int(row["release_year"]),
             "fr_release_date": row["fr_release_date"],
             "cinema_wednesday": row["cinema_wednesday"],
             "rating": row.get("rating") or 0.0,
@@ -272,13 +289,17 @@ class CinemaNostalgiaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "genres": genres,
             "overview": overview,
             "poster_url": f"{TMDB_POSTER_BASE}{poster_path}" if poster_path else None,
-            "backdrop_url": f"{TMDB_BACKDROP_BASE}{backdrop_path}" if backdrop_path else None,
+            "backdrop_url": f"{TMDB_BACKDROP_BASE}{backdrop_path}"
+            if backdrop_path
+            else None,
         }
 
     @staticmethod
-    def _pick_varied_movies(pool: list[dict[str, Any]], count: int = 7) -> list[dict[str, Any]]:
+    def _pick_varied_movies(
+        pool: list[dict[str, Any]], count: int = 7
+    ) -> list[dict[str, Any]]:
         """Tire `count` films sans doublon en privilégiant des années différentes."""
-        if len(pool) <= count:
+        if len(pool) < count:
             shuffled = list(pool)
             random.shuffle(shuffled)
             return shuffled
@@ -306,9 +327,7 @@ class CinemaNostalgiaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         random.shuffle(selected)
         return selected
 
-    async def _async_generate_week(
-        self, state: dict[str, Any], ref_wed: date
-    ) -> None:
+    async def _async_generate_week(self, state: dict[str, Any], ref_wed: date) -> None:
         """Génère les 7 films de la semaine en excluant uniquement ceux marqués 'vus'."""
         min_score = float(self.cfg.get(CONF_MIN_SCORE, DEFAULT_MIN_SCORE))
         seen_movies: set[str] = set(state.get("seen_movies", []))
@@ -316,172 +335,203 @@ class CinemaNostalgiaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         pool = await self.hass.async_add_executor_job(
             self._query_candidates_sync, ref_wed, min_score, seen_movies
         )
-        if not pool:
-            raise UpdateFailed(
-                "Aucun film disponible cette semaine (pensez à réinitialiser les films vus)."
-            )
-
         picks = self._pick_varied_movies(pool, count=7)
         days_map: dict[str, dict[str, Any]] = {}
-        for idx in range(7):
-            day_iso = (ref_wed + timedelta(days=idx)).isoformat()
-            days_map[day_iso] = picks[idx % len(picks)]
+        if picks:
+            for idx in range(7):
+                day_iso = (ref_wed + timedelta(days=idx)).isoformat()
+                days_map[day_iso] = picks[idx % len(picks)]
 
         state["current_week"] = ref_wed.isoformat()
-        state["week_skipped"] = []  # Remis à zéro chaque nouvelle semaine cinéma
+        state["week_skipped"] = []
         state["min_score_used"] = min_score
         state["pool_size"] = len(pool)
         state["days"] = days_map
         await self._async_save_state(state)
 
-    async def async_repick_today(self) -> None:
-        """Change le film d'aujourd'hui sans le marquer définitivement comme vu."""
-        state = await self._async_load_state()
-        today = dt_util.now().date()
-        today_iso = today.isoformat()
-        ref_wed = get_reference_wednesday(today)
-        min_score = float(self.cfg.get(CONF_MIN_SCORE, DEFAULT_MIN_SCORE))
+    async def _async_change_today(self, *, mark_seen: bool) -> None:
+        """Replace today's movie and optionally record it as seen."""
+        async with self._state_lock:
+            state = await self._async_load_state()
+            today = dt_util.now().date()
+            today_iso = today.isoformat()
+            current_movie = state["days"].get(today_iso)
+            if not current_movie:
+                raise HomeAssistantError("No movie is scheduled for today.")
 
-        current_movie = state.get("days", {}).get(today_iso)
-        if current_movie:
-            skipped = state.setdefault("week_skipped", [])
-            if current_movie["imdb_id"] not in skipped:
-                skipped.append(current_movie["imdb_id"])
+            if mark_seen and current_movie["imdb_id"] not in state["seen_movies"]:
+                state["seen_movies"].append(current_movie["imdb_id"])
 
-        seen = set(state.get("seen_movies", []))
-        week_ids = {m["imdb_id"] for m in state.get("days", {}).values()}
-        skipped_ids = set(state.get("week_skipped", []))
-        excluded = seen | week_ids | skipped_ids
+            excluded = (
+                set(state["seen_movies"])
+                | set(state["week_skipped"])
+                | {movie["imdb_id"] for movie in state["days"].values()}
+            )
+            pool = await self.hass.async_add_executor_job(
+                self._query_candidates_sync,
+                get_reference_wednesday(today),
+                float(self.cfg.get(CONF_MIN_SCORE, DEFAULT_MIN_SCORE)),
+                excluded,
+            )
+            if pool:
+                if current_movie["imdb_id"] not in state["week_skipped"]:
+                    state["week_skipped"].append(current_movie["imdb_id"])
+                state["days"][today_iso] = random.choice(pool)
+            elif not mark_seen:
+                raise HomeAssistantError("No replacement movie is available this week.")
 
-        pool = await self.hass.async_add_executor_job(
-            self._query_candidates_sync, ref_wed, min_score, excluded
-        )
-        if not pool:
-            raise HomeAssistantError("Plus aucun autre film disponible pour cette semaine.")
-
-        state.setdefault("days", {})[today_iso] = random.choice(pool)
-        await self._async_save_state(state)
+            await self._async_save_state(state)
         await self.async_request_refresh()
+
+    async def async_repick_today(self) -> None:
+        """Pick a different film for today."""
+        await self._async_change_today(mark_seen=False)
 
     async def async_mark_today_as_seen(self) -> None:
-        """Marque explicitement le film du jour comme 'vu' et en pioche un nouveau."""
-        state = await self._async_load_state()
-        today = dt_util.now().date()
-        today_iso = today.isoformat()
-        current_movie = state.get("days", {}).get(today_iso)
-
-        if not current_movie:
-            raise HomeAssistantError("Aucun film du jour à marquer comme vu.")
-
-        seen_list: list[str] = state.setdefault("seen_movies", [])
-        imdb_id = current_movie["imdb_id"]
-        if imdb_id not in seen_list:
-            seen_list.append(imdb_id)
-            await self._async_save_state(state)
-
-        # Tire automatiquement un autre film pour remplacer celui qui vient d'être marqué vu
-        await self.async_repick_today()
+        """Mark today's film as seen and pick a replacement when available."""
+        await self._async_change_today(mark_seen=True)
 
     async def async_reset_seen_movies(self) -> None:
-        """Vide complètement la liste des films marqués comme vus."""
-        state = await self._async_load_state()
-        state["seen_movies"] = []
-        state["week_skipped"] = []
-        await self._async_save_state(state)
+        """Clear seen movies and movies skipped in the current week."""
+        async with self._state_lock:
+            state = await self._async_load_state()
+            state["seen_movies"] = []
+            state["week_skipped"] = []
+            if not state["days"]:
+                state["current_week"] = None
+            await self._async_save_state(state)
         await self.async_request_refresh()
 
-    async def _async_check_in_radarr(self, tmdb_id: int) -> bool | None:
-        if not self.radarr_enabled:
-            return None
-        base_url = str(self.cfg[CONF_RADARR_URL]).rstrip("/")
-        api_key = str(self.cfg[CONF_RADARR_API_KEY])
-        session = async_get_clientsession(self.hass)
-        try:
-            async with session.get(
-                f"{base_url}/api/v3/movie",
-                params={"tmdbId": tmdb_id},
-                headers={"X-Api-Key": api_key},
-                timeout=aiohttp.ClientTimeout(total=10),
-            ) as resp:
-                if resp.status == 200:
-                    items = await resp.json()
-                    return isinstance(items, list) and len(items) > 0
-        except aiohttp.ClientError as err:
-            _LOGGER.debug("Radarr injoignable pour la vérification : %s", err)
-        return None
+    async def _async_fetch_radarr_ids(self, tmdb_id: int | None = None) -> set[int]:
+        """Read the TMDB identifiers from Radarr's movie library."""
+        cfg = self.cfg
+        base_url = cfg[CONF_RADARR_URL].rstrip("/")
+        async with async_get_clientsession(self.hass).get(
+            f"{base_url}/api/v3/movie",
+            params={"tmdbId": tmdb_id} if tmdb_id is not None else None,
+            headers={"X-Api-Key": cfg[CONF_RADARR_API_KEY]},
+            timeout=aiohttp.ClientTimeout(total=15),
+        ) as response:
+            response.raise_for_status()
+            items = await response.json()
+            if not isinstance(items, list):
+                raise TypeError("Unexpected Radarr movie response")
+            return {int(item["tmdbId"]) for item in items}
 
-    async def async_add_today_to_radarr(self) -> None:
-        if not self.radarr_enabled:
-            raise HomeAssistantError("Radarr n'est pas configuré dans Cinema Nostalgia.")
-        if not self.data or not self.data.get("today"):
-            raise HomeAssistantError("Aucun film du jour disponible.")
+    async def async_add_movie_to_radarr(
+        self, tmdb_id: int, title: str | None = None, year: int | None = None
+    ) -> None:
+        """Request a TMDB movie from Radarr, regardless of the current schedule."""
+        cfg = self.cfg
+        if (
+            not self.radarr_enabled
+            or not cfg.get(CONF_RADARR_ROOT_FOLDER)
+            or not cfg.get(CONF_RADARR_QUALITY_PROFILE_ID)
+        ):
+            raise HomeAssistantError(
+                "Configure Radarr in the Cinema Nostalgia options first."
+            )
 
-        movie = self.data["today"]
-        tmdb_id = movie["tmdb_id"]
-        base_url = str(self.cfg[CONF_RADARR_URL]).rstrip("/")
-        api_key = str(self.cfg[CONF_RADARR_API_KEY])
-        root_folder = self.cfg.get(CONF_RADARR_ROOT_FOLDER)
-        quality_id = int(self.cfg.get(CONF_RADARR_QUALITY_PROFILE_ID, 1))
-        search_now = bool(self.cfg.get(CONF_RADARR_SEARCH_ON_ADD, DEFAULT_SEARCH_ON_ADD))
-
-        if await self._async_check_in_radarr(tmdb_id):
-            await self.async_request_refresh()
-            return
-
+        base_url = cfg[CONF_RADARR_URL].rstrip("/")
         payload = {
             "tmdbId": tmdb_id,
-            "title": movie["title"],
-            "year": movie["year"],
-            "qualityProfileId": quality_id,
-            "rootFolderPath": root_folder,
+            "qualityProfileId": int(cfg[CONF_RADARR_QUALITY_PROFILE_ID]),
+            "rootFolderPath": cfg[CONF_RADARR_ROOT_FOLDER],
             "monitored": True,
-            "addOptions": {"searchForMovie": search_now},
-        }
-
-        session = async_get_clientsession(self.hass)
-        async with session.post(
-            f"{base_url}/api/v3/movie",
-            json=payload,
-            headers={"X-Api-Key": api_key},
-            timeout=aiohttp.ClientTimeout(total=20),
-        ) as resp:
-            if resp.status not in (200, 201):
-                body = await resp.text()
-                raise HomeAssistantError(
-                    f"Erreur Radarr (HTTP {resp.status}) : {body[:200]}"
+            "addOptions": {
+                "searchForMovie": cfg.get(
+                    CONF_RADARR_SEARCH_ON_ADD, DEFAULT_SEARCH_ON_ADD
                 )
+            },
+        }
+        if title:
+            payload["title"] = title
+        if year:
+            payload["year"] = year
+
+        async with self._radarr_lock:
+            try:
+                if tmdb_id not in await self._async_fetch_radarr_ids(tmdb_id):
+                    async with async_get_clientsession(self.hass).post(
+                        f"{base_url}/api/v3/movie",
+                        json=payload,
+                        headers={"X-Api-Key": cfg[CONF_RADARR_API_KEY]},
+                        timeout=aiohttp.ClientTimeout(total=20),
+                    ) as response:
+                        response.raise_for_status()
+            except aiohttp.ClientResponseError as err:
+                raise HomeAssistantError(
+                    f"Radarr request failed (HTTP {err.status})."
+                ) from err
+            except (
+                aiohttp.ClientError,
+                TimeoutError,
+                ValueError,
+                KeyError,
+                TypeError,
+            ) as err:
+                raise HomeAssistantError(
+                    "Could not complete the request to Radarr."
+                ) from err
+
+            if self._radarr_ids is not None:
+                self._radarr_ids.add(tmdb_id)
 
         await self.async_request_refresh()
 
     async def _async_update_data(self) -> dict[str, Any]:
-        state = await self._async_load_state()
-        await self._async_ensure_database(state)
+        async with self._state_lock:
+            state = await self._async_load_state()
+            previous_tag = state.get("db_release_tag")
+            await self._async_ensure_database(state)
+            today = dt_util.now().date()
+            today_iso = today.isoformat()
+            ref_wed = get_reference_wednesday(today)
+            min_score = float(self.cfg.get(CONF_MIN_SCORE, DEFAULT_MIN_SCORE))
+            expected_dates = {
+                (ref_wed + timedelta(days=offset)).isoformat() for offset in range(7)
+            }
+            if (
+                state["current_week"] != ref_wed.isoformat()
+                or state.get("min_score_used") != min_score
+                or (state["days"] and state["days"].keys() != expected_dates)
+                or (not state["days"] and state.get("db_release_tag") != previous_tag)
+            ):
+                await self._async_generate_week(state, ref_wed)
 
-        today = dt_util.now().date()
-        today_iso = today.isoformat()
-        ref_wed = get_reference_wednesday(today)
-        min_score = float(self.cfg.get(CONF_MIN_SCORE, DEFAULT_MIN_SCORE))
+        if self.radarr_enabled:
+            async with self._radarr_lock:
+                try:
+                    self._radarr_ids = await self._async_fetch_radarr_ids()
+                except (
+                    aiohttp.ClientError,
+                    TimeoutError,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                ):
+                    _LOGGER.debug("Could not refresh the Radarr library")
+        else:
+            self._radarr_ids = None
 
-        if (
-            state.get("current_week") != ref_wed.isoformat()
-            or today_iso not in state.get("days", {})
-            or state.get("min_score_used") != min_score
-        ):
-            await self._async_generate_week(state, ref_wed)
-
-        seen_set = set(state.get("seen_movies", []))
-        today_movie = dict(state["days"][today_iso])
-        today_movie["is_seen"] = today_movie["imdb_id"] in seen_set
-        today_movie["seen_count"] = len(seen_set)
-        today_movie["in_radarr"] = await self._async_check_in_radarr(
-            today_movie["tmdb_id"]
-        )
-
+        seen = set(state["seen_movies"])
+        schedule = {
+            day: {
+                **movie,
+                "in_radarr": (
+                    int(movie["tmdb_id"]) in self._radarr_ids
+                    if self._radarr_ids is not None
+                    else None
+                ),
+                "is_seen": movie["imdb_id"] in seen,
+                "seen_count": len(seen),
+            }
+            for day, movie in state["days"].items()
+        }
         return {
             "today_date": today_iso,
             "reference_wednesday": ref_wed.isoformat(),
             "pool_size": state.get("pool_size", 0),
             "db_release_tag": state.get("db_release_tag"),
-            "today": today_movie,
-            "week_schedule": state["days"],
+            "week_schedule": schedule,
         }

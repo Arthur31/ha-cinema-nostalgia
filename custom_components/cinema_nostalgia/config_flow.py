@@ -6,7 +6,6 @@ from typing import Any
 
 import aiohttp
 import voluptuous as vol
-
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
@@ -40,17 +39,25 @@ async def _fetch_radarr_options(
     ) as resp:
         resp.raise_for_status()
         folders_data = await resp.json()
-        folders = [f["path"] for f in folders_data if f.get("path")]
+        folders = [
+            f["path"] for f in folders_data if isinstance(f, dict) and f.get("path")
+        ]
 
     async with session.get(
         f"{base}/api/v3/qualityprofile", headers=headers, timeout=timeout
     ) as resp:
         resp.raise_for_status()
         profiles_data = await resp.json()
-        profiles = {str(p["id"]): p["name"] for p in profiles_data if "id" in p}
+        profiles = {
+            str(p["id"]): p["name"]
+            for p in profiles_data
+            if isinstance(p, dict) and p.get("id") and p.get("name")
+        }
 
     if not folders or not profiles:
-        raise ValueError("Aucun dossier racine ou profil de qualité trouvé dans Radarr.")
+        raise ValueError(
+            "Aucun dossier racine ou profil de qualité trouvé dans Radarr."
+        )
     return folders, profiles
 
 
@@ -74,7 +81,9 @@ def _base_schema(defaults: dict[str, Any]) -> vol.Schema:
             vol.Optional(
                 CONF_RADARR_API_KEY,
                 description={"suggested_value": defaults.get(CONF_RADARR_API_KEY, "")},
-            ): str,
+            ): selector.TextSelector(
+                selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+            ),
         }
     )
 
@@ -106,13 +115,21 @@ class CinemaNostalgiaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 CONF_RADARR_API_KEY: radarr_key,
             }
 
-            if radarr_url and radarr_key:
+            if bool(radarr_url) != bool(radarr_key):
+                errors["base"] = "incomplete_radarr_settings"
+            elif radarr_url:
                 try:
                     self._folders, self._profiles = await _fetch_radarr_options(
                         self.hass, radarr_url, radarr_key
                     )
                     return await self.async_step_radarr()
-                except Exception:
+                except (
+                    aiohttp.ClientError,
+                    TimeoutError,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                ):
                     errors["base"] = "cannot_connect_radarr"
             else:
                 return self.async_create_entry(
@@ -120,7 +137,7 @@ class CinemaNostalgiaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 )
 
         return self.async_show_form(
-            step_id="user", data_schema=_base_schema({}), errors=errors
+            step_id="user", data_schema=_base_schema(self._draft), errors=errors
         )
 
     async def async_step_radarr(
@@ -186,19 +203,29 @@ class CinemaNostalgiaOptionsFlow(config_entries.OptionsFlow):
                 CONF_RADARR_API_KEY: radarr_key,
             }
 
-            if radarr_url and radarr_key:
+            if bool(radarr_url) != bool(radarr_key):
+                errors["base"] = "incomplete_radarr_settings"
+            elif radarr_url:
                 try:
                     self._folders, self._profiles = await _fetch_radarr_options(
                         self.hass, radarr_url, radarr_key
                     )
                     return await self.async_step_radarr()
-                except Exception:
+                except (
+                    aiohttp.ClientError,
+                    TimeoutError,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                ):
                     errors["base"] = "cannot_connect_radarr"
             else:
                 return self.async_create_entry(title="", data=self._draft)
 
         return self.async_show_form(
-            step_id="init", data_schema=_base_schema(current), errors=errors
+            step_id="init",
+            data_schema=_base_schema(self._draft or current),
+            errors=errors,
         )
 
     async def async_step_radarr(
@@ -239,7 +266,9 @@ class CinemaNostalgiaOptionsFlow(config_entries.OptionsFlow):
                 ),
                 vol.Required(
                     CONF_RADARR_SEARCH_ON_ADD,
-                    default=current.get(CONF_RADARR_SEARCH_ON_ADD, DEFAULT_SEARCH_ON_ADD),
+                    default=current.get(
+                        CONF_RADARR_SEARCH_ON_ADD, DEFAULT_SEARCH_ON_ADD
+                    ),
                 ): bool,
             }
         )

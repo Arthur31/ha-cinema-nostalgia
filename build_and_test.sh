@@ -1,29 +1,33 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-source .venv/bin/activate
-export TMDB_API_KEY="f3240ec9e2407b9cc0e863f9c0f680ad"
+cd "$(dirname "$0")"
+: "${TMDB_API_KEY:?Set TMDB_API_KEY before running this script}"
+work_dir="$(mktemp -d)"
+trap 'rm -rf "$work_dir"' EXIT
 
-echo "Conf DONE ✅"
+python_cmd=python3
+if [[ -x .venv/bin/python ]]; then
+    python_cmd=.venv/bin/python
+fi
 
-rm dist/test_movies.db
-rm dist/test_movies.db.gz
+db_path="$work_dir/test_movies.db"
+"$python_cmd" builder/fetch_movies.py --db "$db_path" --start-year 1999 --end-year 2000
 
-echo "BD CLEAN ✅"
-
-
-python builder/fetch_movies.py --db dist/test_movies.db --start-year 1999 --end-year 2000
-
-echo "BD Build DONE ✅"
-
-
-python -c "
+"$python_cmd" - "$db_path" <<'PYTHON'
 import sqlite3
-conn = sqlite3.connect('dist/test_movies.db')
-for row in conn.execute('''
-    SELECT cinema_wednesday, week_rank, title_fr, imdb_id, rating, round(hybrid_score, 2)
-    FROM movies
-    WHERE cinema_wednesday LIKE '%-12-%'
-    ORDER BY cinema_wednesday, week_rank
-'''):
-    print(row)
-"
+import sys
+
+with sqlite3.connect(sys.argv[1]) as conn:
+    if conn.execute("PRAGMA quick_check").fetchone() != ("ok",):
+        raise SystemExit("SQLite integrity check failed")
+    if not conn.execute("SELECT COUNT(*) FROM movies").fetchone()[0]:
+        raise SystemExit("The test database contains no movies")
+    for row in conn.execute("""
+        SELECT cinema_wednesday, week_rank, title_fr, imdb_id, rating, round(hybrid_score, 2)
+        FROM movies
+        WHERE cinema_wednesday LIKE '%-12-%'
+        ORDER BY cinema_wednesday, week_rank
+    """):
+        print(row)
+PYTHON

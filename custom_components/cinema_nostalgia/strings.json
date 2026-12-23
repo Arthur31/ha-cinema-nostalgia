@@ -2,52 +2,53 @@
   "config": {
     "step": {
       "user": {
-        "title": "Configuration Cinema Nostalgia",
-        "description": "Choisissez le niveau de notoriété minimum des films proposés. Renseignez Radarr (optionnel) pour activer l'ajout en un clic.",
+        "title": "Cinema Nostalgia setup",
+        "description": "Set the minimum movie popularity score. Enter Radarr details to enable movie requests.",
         "data": {
-          "min_score": "Score de notoriété minimum (13 = équilibré, 16 = blockbusters)",
-          "radarr_url": "URL Radarr (ex: http://192.168.1.50:7878)",
-          "radarr_api_key": "Clé API Radarr"
+          "min_score": "Minimum popularity score (13 = balanced, 16 = blockbusters)",
+          "radarr_url": "Radarr URL",
+          "radarr_api_key": "Radarr API key"
         }
       },
       "radarr": {
-        "title": "Options Radarr",
-        "description": "Sélectionnez le dossier et le profil de qualité à utiliser lors de l'envoi d'un film à Radarr.",
+        "title": "Radarr settings",
         "data": {
-          "radarr_root_folder": "Dossier racine des films",
-          "radarr_quality_profile_id": "Profil de qualité",
-          "radarr_search_on_add": "Lancer le téléchargement immédiatement lors de l'ajout"
+          "radarr_root_folder": "Movie root folder",
+          "radarr_quality_profile_id": "Quality profile",
+          "radarr_search_on_add": "Search for the movie immediately after adding it"
         }
       }
     },
     "error": {
-      "cannot_connect_radarr": "Impossible de se connecter à Radarr (vérifiez l'URL et la clé API)."
+      "cannot_connect_radarr": "Could not connect to Radarr. Check the URL and API key.",
+      "incomplete_radarr_settings": "Enter both the Radarr URL and API key, or leave both blank."
     },
     "abort": {
-      "single_instance_allowed": "Cinema Nostalgia est déjà configuré."
+      "single_instance_allowed": "Cinema Nostalgia is already configured."
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "Options Cinema Nostalgia",
+        "title": "Cinema Nostalgia settings",
         "data": {
-          "min_score": "Score de notoriété minimum (13 = équilibré, 16 = blockbusters)",
-          "radarr_url": "URL Radarr (laisser vide pour désactiver)",
-          "radarr_api_key": "Clé API Radarr"
+          "min_score": "Minimum popularity score (13 = balanced, 16 = blockbusters)",
+          "radarr_url": "Radarr URL",
+          "radarr_api_key": "Radarr API key"
         }
       },
       "radarr": {
-        "title": "Options Radarr",
+        "title": "Radarr settings",
         "data": {
-          "radarr_root_folder": "Dossier racine des films",
-          "radarr_quality_profile_id": "Profil de qualité",
-          "radarr_search_on_add": "Lancer le téléchargement immédiatement lors de l'ajout"
+          "radarr_root_folder": "Movie root folder",
+          "radarr_quality_profile_id": "Quality profile",
+          "radarr_search_on_add": "Search for the movie immediately after adding it"
         }
       }
     },
     "error": {
-      "cannot_connect_radarr": "Impossible de se connecter à Radarr (vérifiez l'URL et la clé API)."
+      "cannot_connect_radarr": "Could not connect to Radarr. Check the URL and API key.",
+      "incomplete_radarr_settings": "Enter both the Radarr URL and API key, or leave both blank."
     }
   }
 }

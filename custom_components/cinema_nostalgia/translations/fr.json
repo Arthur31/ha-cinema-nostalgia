@@ -16,12 +16,13 @@
         "data": {
           "radarr_root_folder": "Dossier racine des films",
           "radarr_quality_profile_id": "Profil de qualité",
-          "radarr_search_on_add": "Lancer le téléchargement immédiatement lors de l'ajout"
+          "radarr_search_on_add": "Rechercher le film immédiatement après son ajout"
         }
       }
     },
     "error": {
-      "cannot_connect_radarr": "Impossible de se connecter à Radarr (vérifiez l'URL et la clé API)."
+      "cannot_connect_radarr": "Impossible de se connecter à Radarr (vérifiez l'URL et la clé API).",
+      "incomplete_radarr_settings": "Renseignez l’URL et la clé API de Radarr, ou laissez les deux champs vides."
     },
     "abort": {
       "single_instance_allowed": "Cinema Nostalgia est déjà configuré."
@@ -42,12 +43,13 @@
         "data": {
           "radarr_root_folder": "Dossier racine des films",
           "radarr_quality_profile_id": "Profil de qualité",
-          "radarr_search_on_add": "Lancer le téléchargement immédiatement lors de l'ajout"
+          "radarr_search_on_add": "Rechercher le film immédiatement après son ajout"
         }
       }
     },
     "error": {
-      "cannot_connect_radarr": "Impossible de se connecter à Radarr (vérifiez l'URL et la clé API)."
+      "cannot_connect_radarr": "Impossible de se connecter à Radarr (vérifiez l'URL et la clé API).",
+      "incomplete_radarr_settings": "Renseignez l’URL et la clé API de Radarr, ou laissez les deux champs vides."
     }
   }
 }

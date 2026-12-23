@@ -1,0 +1,35 @@
+add_to_radarr:
+  name: Add movie to Radarr
+  description: Requests a movie by TMDB ID using the configured Radarr instance.
+  fields:
+    tmdb_id:
+      name: TMDB ID
+      description: TMDB identifier of the movie. Available on each movie sensor.
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 2147483647
+          mode: box
+    title:
+      name: Title
+      description: Optional movie title to send with the request.
+      selector:
+        text:
+    year:
+      name: Year
+      description: Optional release year to send with the request.
+      selector:
+        number:
+          min: 1
+          max: 9999
+          mode: box
+mark_seen:
+  name: Mark today's movie as seen
+  description: Adds today's movie to the seen list and picks a replacement when available.
+repick_today:
+  name: Repick today's movie
+  description: Picks a different movie for today.
+reset_seen:
+  name: Reset seen movies
+  description: Clears the seen list and the movies skipped this week.

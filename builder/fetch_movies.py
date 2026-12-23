@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Builder SQLite pour Cinema Nostalgia (1990-2025+).
 Interroge l'API TMDB par semaine cinéma française (mercredi -> mardi),
@@ -13,20 +12,14 @@ import math
 import os
 import shutil
 import sqlite3
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import aiohttp
 
 TMDB_BASE_URL = "https://api.themoviedb.org/3"
 SCHEMA_PATH = Path(__file__).parent / "schema.sql"
-
-# Seuils de filtrage pour garantir des films connus et trouvables
-# MIN_VOTE_COUNT = 80
-# MIN_RUNTIME_MINUTES = 60
-# TOP_N_PER_WEEK = 5
-# CANDIDATES_TO_INSPECT = 10  # On inspecte les 10 premiers avant de garder le Top 5
 
 MIN_VOTES_INTL = 500
 MIN_VOTES_FR = 200
@@ -77,7 +70,6 @@ def extract_fr_theatrical_date(
     comprise dans la semaine cible (évite les ressorties tardives mal classées).
     """
     results = release_dates_payload.get("results", [])
-    fallback_fr_date: str | None = None
 
     for country in results:
         if country.get("iso_3166_1") != "FR":
@@ -98,9 +90,6 @@ def extract_fr_theatrical_date(
             except ValueError:
                 continue
 
-            if fallback_fr_date is None:
-                fallback_fr_date = raw_date
-
             # Si la toute première sortie salle FR est bien antérieure à cette semaine,
             # c'est une ressortie au cinéma : on l'ignore !
             if parsed < window_start - timedelta(days=30):
@@ -109,7 +98,7 @@ def extract_fr_theatrical_date(
             if window_start <= parsed <= window_end:
                 return raw_date
 
-    return fallback_fr_date
+    return None
 
 
 class TMDBClient:
@@ -118,16 +107,18 @@ class TMDBClient:
         self.semaphore = asyncio.Semaphore(max_concurrency)
         self.session: aiohttp.ClientSession | None = None
 
-    async def __aenter__(self) -> "TMDBClient":
+    async def __aenter__(self) -> Self:
         timeout = aiohttp.ClientTimeout(total=30)
         self.session = aiohttp.ClientSession(timeout=timeout)
         return self
 
-    async def __aexit__(self, *exc: Any) -> None:
+    async def __aexit__(self, *exc: object) -> None:
         if self.session:
             await self.session.close()
 
-    async def get(self, endpoint: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def get(
+        self, endpoint: str, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         assert self.session is not None
         query = {"api_key": self.api_key, **(params or {})}
         url = f"{TMDB_BASE_URL}{endpoint}"
@@ -142,14 +133,16 @@ class TMDBClient:
                             continue
                         resp.raise_for_status()
                         return await resp.json()
-                except (aiohttp.ClientError, asyncio.TimeoutError):
+                except (TimeoutError, aiohttp.ClientError):
                     if attempt == 3:
                         raise
                     await asyncio.sleep(1.5 * (attempt + 1))
-        return {}
+        raise RuntimeError(f"TMDB rate limit persisted for {endpoint}")
 
 
-async def process_cinema_week(client: TMDBClient, wednesday: date) -> list[tuple[Any, ...]]:
+async def process_cinema_week(
+    client: TMDBClient, wednesday: date
+) -> list[tuple[Any, ...]]:
     """Récupère, filtre et classe le Top 5 qualitatif d'une semaine cinéma (mercredi -> mardi)."""
     tuesday = wednesday + timedelta(days=6)
     params = {
@@ -177,11 +170,11 @@ async def process_cinema_week(client: TMDBClient, wednesday: date) -> list[tuple
         )
         for item in raw_candidates
     ]
-    details_list = await asyncio.gather(*detail_tasks, return_exceptions=True)
+    details_list = await asyncio.gather(*detail_tasks)
 
     enriched: list[dict[str, Any]] = []
     for detail in details_list:
-        if isinstance(detail, Exception) or not isinstance(detail, dict) or not detail.get("id"):
+        if not detail.get("id"):
             continue
 
         imdb_id = (detail.get("external_ids") or {}).get("imdb_id")
@@ -218,7 +211,9 @@ async def process_cinema_week(client: TMDBClient, wednesday: date) -> list[tuple
             {
                 "tmdb_id": int(detail["id"]),
                 "imdb_id": imdb_id,
-                "title_fr": detail.get("title") or detail.get("original_title") or "Sans titre",
+                "title_fr": detail.get("title")
+                or detail.get("original_title")
+                or "Sans titre",
                 "original_title": detail.get("original_title") or "",
                 "original_language": orig_lang,
                 "fr_release_date": fr_date,
@@ -272,7 +267,9 @@ def init_db(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-async def build_database(api_key: str, db_path: Path, start_year: int, end_year: int) -> None:
+async def build_database(
+    api_key: str, db_path: Path, start_year: int, end_year: int
+) -> None:
     conn = init_db(db_path)
 
     async with TMDBClient(api_key=api_key) as client:
@@ -302,8 +299,13 @@ async def build_database(api_key: str, db_path: Path, start_year: int, end_year:
             conn.commit()
             print(f"[{year}] {len(year_rows)} films enregistrés.")
 
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_iso = datetime.now(UTC).isoformat()
     total_count = conn.execute("SELECT COUNT(*) FROM movies").fetchone()[0]
+    if not total_count:
+        conn.close()
+        raise RuntimeError(
+            "La base ne contient aucun film. Aucune archive n’a été créée."
+        )
     min_y, max_y = conn.execute(
         "SELECT MIN(release_year), MAX(release_year) FROM movies"
     ).fetchone()
@@ -328,20 +330,32 @@ async def build_database(api_key: str, db_path: Path, start_year: int, end_year:
 
     size_mb = db_path.stat().st_size / (1024 * 1024)
     gz_mb = gz_path.stat().st_size / (1024 * 1024)
-    print(f"Terminé ! Total: {total_count} films | DB: {size_mb:.2f} Mo | GZ: {gz_mb:.2f} Mo")
+    print(
+        f"Terminé ! Total: {total_count} films | DB: {size_mb:.2f} Mo | GZ: {gz_mb:.2f} Mo"
+    )
 
 
 def main() -> None:
     default_end_year = date.today().year - 1
-    parser = argparse.ArgumentParser(description="Construit la base SQLite Cinema Nostalgia.")
-    parser.add_argument("--db", default="dist/movies.db", help="Chemin du fichier SQLite")
+    parser = argparse.ArgumentParser(
+        description="Construit la base SQLite Cinema Nostalgia."
+    )
+    parser.add_argument(
+        "--db", default="dist/movies.db", help="Chemin du fichier SQLite"
+    )
     parser.add_argument("--start-year", type=int, default=1990, help="Année de début")
-    parser.add_argument("--end-year", type=int, default=default_end_year, help="Année de fin")
+    parser.add_argument(
+        "--end-year", type=int, default=default_end_year, help="Année de fin"
+    )
     args = parser.parse_args()
+    if not 1 <= args.start_year <= args.end_year < 9999:
+        parser.error("Les années doivent respecter 1 ≤ début ≤ fin < 9999.")
 
     api_key = os.environ.get("TMDB_API_KEY", "").strip()
     if not api_key:
-        raise SystemExit("Erreur : la variable d'environnement TMDB_API_KEY est manquante.")
+        raise SystemExit(
+            "Erreur : la variable d'environnement TMDB_API_KEY est manquante."
+        )
 
     asyncio.run(build_database(api_key, Path(args.db), args.start_year, args.end_year))
 

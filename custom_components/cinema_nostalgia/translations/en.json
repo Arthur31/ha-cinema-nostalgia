@@ -1,0 +1,54 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Cinema Nostalgia setup",
+        "description": "Set the minimum movie popularity score. Enter Radarr details to enable movie requests.",
+        "data": {
+          "min_score": "Minimum popularity score (13 = balanced, 16 = blockbusters)",
+          "radarr_url": "Radarr URL",
+          "radarr_api_key": "Radarr API key"
+        }
+      },
+      "radarr": {
+        "title": "Radarr settings",
+        "data": {
+          "radarr_root_folder": "Movie root folder",
+          "radarr_quality_profile_id": "Quality profile",
+          "radarr_search_on_add": "Search for the movie immediately after adding it"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect_radarr": "Could not connect to Radarr. Check the URL and API key.",
+      "incomplete_radarr_settings": "Enter both the Radarr URL and API key, or leave both blank."
+    },
+    "abort": {
+      "single_instance_allowed": "Cinema Nostalgia is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Cinema Nostalgia settings",
+        "data": {
+          "min_score": "Minimum popularity score (13 = balanced, 16 = blockbusters)",
+          "radarr_url": "Radarr URL",
+          "radarr_api_key": "Radarr API key"
+        }
+      },
+      "radarr": {
+        "title": "Radarr settings",
+        "data": {
+          "radarr_root_folder": "Movie root folder",
+          "radarr_quality_profile_id": "Quality profile",
+          "radarr_search_on_add": "Search for the movie immediately after adding it"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect_radarr": "Could not connect to Radarr. Check the URL and API key.",
+      "incomplete_radarr_settings": "Enter both the Radarr URL and API key, or leave both blank."
+    }
+  }
+}
