@@ -1,7 +1,9 @@
 {
   "domain": "cinema_nostalgia",
   "name": "Cinema Nostalgia",
-  "codeowners": ["@Arthur31"],
+  "codeowners": [
+    "@Arthur31"
+  ],
   "config_flow": true,
   "documentation": "https://github.com/Arthur31/ha-cinema-nostalgia",
   "iot_class": "cloud_polling",
