@@ -1,0 +1,53 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Configuration Cinema Nostalgia",
+        "description": "Choisissez le niveau de notoriété minimum des films proposés. Renseignez Radarr (optionnel) pour activer l'ajout en un clic.",
+        "data": {
+          "min_score": "Score de notoriété minimum (13 = équilibré, 16 = blockbusters)",
+          "radarr_url": "URL Radarr (ex: http://192.168.1.50:7878)",
+          "radarr_api_key": "Clé API Radarr"
+        }
+      },
+      "radarr": {
+        "title": "Options Radarr",
+        "description": "Sélectionnez le dossier et le profil de qualité à utiliser lors de l'envoi d'un film à Radarr.",
+        "data": {
+          "radarr_root_folder": "Dossier racine des films",
+          "radarr_quality_profile_id": "Profil de qualité",
+          "radarr_search_on_add": "Lancer le téléchargement immédiatement lors de l'ajout"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect_radarr": "Impossible de se connecter à Radarr (vérifiez l'URL et la clé API)."
+    },
+    "abort": {
+      "single_instance_allowed": "Cinema Nostalgia est déjà configuré."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Options Cinema Nostalgia",
+        "data": {
+          "min_score": "Score de notoriété minimum (13 = équilibré, 16 = blockbusters)",
+          "radarr_url": "URL Radarr (laisser vide pour désactiver)",
+          "radarr_api_key": "Clé API Radarr"
+        }
+      },
+      "radarr": {
+        "title": "Options Radarr",
+        "data": {
+          "radarr_root_folder": "Dossier racine des films",
+          "radarr_quality_profile_id": "Profil de qualité",
+          "radarr_search_on_add": "Lancer le téléchargement immédiatement lors de l'ajout"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect_radarr": "Impossible de se connecter à Radarr (vérifiez l'URL et la clé API)."
+    }
+  }
+}

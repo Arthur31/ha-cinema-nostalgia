@@ -1,0 +1,12 @@
+{
+  "domain": "cinema_nostalgia",
+  "name": "Cinema Nostalgia",
+  "codeowners": ["@Arthur31"],
+  "config_flow": true,
+  "documentation": "https://github.com/Arthur31/ha-cinema-nostalgia",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/Arthur31/ha-cinema-nostalgia/issues",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "1.0.0"
+}

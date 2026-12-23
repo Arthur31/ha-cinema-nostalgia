@@ -1,0 +1,95 @@
+name: Build & Publish Cinema SQLite DB
+
+on:
+  schedule:
+    # Tourne le 1er janvier et le 1er juillet à 04h00 UTC
+    - cron: "0 4 1 1,7 *"
+  workflow_dispatch:
+    inputs:
+      full_rebuild:
+        description: "Tout reconstruire depuis 1990 (sinon mise à jour incrémentale)"
+        required: false
+        default: false
+        type: boolean
+      start_year:
+        description: "Année de début personnalisée (optionnel)"
+        required: false
+        type: string
+      end_year:
+        description: "Année de fin personnalisée (défaut: année N-1)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-database:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install aiohttp
+
+      - name: Download previous DB from latest GitHub Release (if incremental)
+        if: ${{ inputs.full_rebuild != true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist
+          if gh release download --pattern "movies.db.gz" --dir dist 2>/dev/null; then
+            echo "Ancienne base trouvée, décompression pour mise à jour incrémentale..."
+            gunzip -f dist/movies.db.gz
+            echo "HAS_PREVIOUS_DB=true" >> "$GITHUB_ENV"
+          else
+            echo "Aucune release existante : premier build complet depuis 1990."
+            echo "HAS_PREVIOUS_DB=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Compute target years & build SQLite DB
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          INPUT_START: ${{ inputs.start_year }}
+          INPUT_END: ${{ inputs.end_year }}
+          FULL_REBUILD: ${{ inputs.full_rebuild }}
+        run: |
+          LAST_COMPLETED_YEAR=$(( $(date +%Y) - 1 ))
+          END_YEAR="${INPUT_END:-$LAST_COMPLETED_YEAR}"
+
+          if [ -n "$INPUT_START" ]; then
+            START_YEAR="$INPUT_START"
+          elif [ "$FULL_REBUILD" = "true" ] || [ "$HAS_PREVIOUS_DB" != "true" ]; then
+            START_YEAR=1990
+          else
+            # En mode incrémental automatique, on rafraîchit les 2 dernières années révolues
+            START_YEAR=$(( END_YEAR - 1 ))
+          fi
+
+          echo "Exécution du builder de $START_YEAR à $END_YEAR..."
+          python builder/fetch_movies.py \
+            --db dist/movies.db \
+            --start-year "$START_YEAR" \
+            --end-year "$END_YEAR"
+
+      - name: Publish new GitHub Release with movies.db.gz
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="db-$(date +%Y.%m.%d-%H%M)"
+          STATS=$(sqlite3 dist/movies.db "SELECT value FROM metadata WHERE key='total_movies';")
+          MIN_Y=$(sqlite3 dist/movies.db "SELECT value FROM metadata WHERE key='min_year';")
+          MAX_Y=$(sqlite3 dist/movies.db "SELECT value FROM metadata WHERE key='max_year';")
+
+          gh release create "$TAG" \
+            dist/movies.db.gz \
+            --title "Cinema DB ($MIN_Y-$MAX_Y) — $TAG" \
+            --notes "Base SQLite mise à jour automatiquement. Contient **$STATS** films ($MIN_Y à $MAX_Y)." \
+            --latest
